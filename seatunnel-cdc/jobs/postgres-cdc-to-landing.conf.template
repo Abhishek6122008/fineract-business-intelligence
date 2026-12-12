@@ -1,0 +1,74 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# One job per source database. The @...@ placeholders are filled by scripts/render_job.py.
+env {
+  job.name = "fbi-landing-@SOURCE_ID@"
+  job.mode = "STREAMING"
+  parallelism = 1
+  checkpoint.interval = 5000
+}
+
+source {
+  Postgres-CDC {
+    plugin_output = "changes"
+    base-url = "@SOURCE_JDBC_URL@"
+    username = "@SOURCE_USER@"
+    password = "@SOURCE_PASSWORD@"
+    database-names = ["@SOURCE_DB@"]
+    schema-names = ["public"]
+    table-names = [@TABLES@]
+    slot.name = "@SLOT_NAME@"
+    decoding.plugin.name = "pgoutput"
+    # Same source requirements as the Debezium connector: the default replica identity (primary key)
+    # is enough, because a delete only needs the key and an update carries the full new row.
+    require-replica-identity-full = false
+    startup.mode = "initial"
+    # Emit Debezium's own envelope (topic, key, value) instead of SeaTunnel rows, so the
+    # existing DebeziumEnvelopeParser reads it unchanged (op, before/after, source.lsn).
+    format = "compatible_debezium_json"
+    debezium {
+      topic.prefix = "@SOURCE_ID@"
+      publication.name = "@PUBLICATION@"
+      publication.autocreate.mode = "disabled"
+      decimal.handling.mode = "string"
+      time.precision.mode = "adaptive_time_microseconds"
+      interval.handling.mode = "string"
+      # Required: SeaTunnel's compatible_debezium_json converter throws a NullPointerException on the
+      # tombstone (null value) Debezium sends after each delete, and the job restarts forever.
+      # The Kafka path sets the same (controlplane/connectors.py).
+      tombstones.on.delete = "false"
+      # Plain JSON like the Kafka Connect JsonConverter in controlplane/connectors.py.
+      key.converter.schemas.enable = "false"
+      value.converter.schemas.enable = "false"
+    }
+  }
+}
+
+sink {
+  Jdbc {
+    plugin_input = "changes"
+    url = "@WAREHOUSE_JDBC_URL@"
+    driver = "org.postgresql.Driver"
+    user = "@LANDING_USER@"
+    password = "@LANDING_PASSWORD@"
+    # SeaTunnel always names the source "postgres_cdc_source" (topic.prefix is ignored), so the job
+    # stamps its own source id on every row.
+    query = "INSERT INTO landing.cdc_event (source_id, topic, key, value) VALUES ('@SOURCE_ID_SQL@', ?, ?, ?)"
+    batch_size = 500
+  }
+}

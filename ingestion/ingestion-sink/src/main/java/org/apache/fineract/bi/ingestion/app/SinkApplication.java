@@ -53,6 +53,7 @@ public final class SinkApplication {
         switch (command) {
             case "provision-topics" -> TopicProvisioner.provision(contract, env);
             case "run" -> run(contract, SinkConfig.from(env, System.getenv()));
+            case "drain-landing" -> LandingDrainer.run(contract, env);
             case "dlt-list" -> DeadLetterListCommand.run(
                 SinkConfig.from(env, System.getenv()), contract,
                 args.length > 1 ? Arrays.copyOfRange(args, 1, args.length) : new String[0]);
@@ -60,7 +61,7 @@ public final class SinkApplication {
                 SinkConfig.from(env, System.getenv()), contract,
                 args.length > 1 ? Arrays.copyOfRange(args, 1, args.length) : new String[0]);
             default -> {
-                System.err.println("Usage: SinkApplication [run|provision-topics|dlt-list|dlt-replay]");
+                System.err.println("Usage: SinkApplication [run|drain-landing|provision-topics|dlt-list|dlt-replay]");
                 System.exit(2);
             }
         }
