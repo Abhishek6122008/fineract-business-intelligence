@@ -143,6 +143,7 @@ warehouse), so "PASSED" means the warehouse matches the source row for row.
 | 9 | Feature flag: second source on PYTHON, `start_shadow --engine KAFKA`, SeaTunnel fills `raw_shadow` during traffic, `cutover-gate`, self-approval, cutover by a second person, then traffic | Gate passed on 13/13 tables with 0 discrepancies; self-approval refused; after cutover all PASSED with every row `_ingest_engine = KAFKA` |
 | 10 | Engine restarted with a 512 MB heap (both jobs via savepoint), 2 sources at 100 tps each for 90 s | Both sources PASSED; latency p50 1.65 s, p95 3.1–3.4 s, p99 4.5 s |
 | 11 | Initial snapshot taken **while** 200 tps of traffic runs on a larger source (67k schedule rows) | All PASSED |
+| 12 | PII: an update to `date_of_birth`, `firstname` and `mobile_no` of one client, read from the landing table before draining | The landed record has only the 14 contract columns of `m_client`; none of the personal fields appear anywhere in it |
 
 Memory in test 10: SeaTunnel engine about 610 MB RSS (`-Xmx512m`, two jobs), drainer about 270 MB
 RSS (`-Xmx256m`). For comparison the Kafka path's compose defaults are memory limits of 1 GB for
@@ -182,9 +183,8 @@ checkpoints and every 500 rows.
 
 ## Not tested yet
 
-- The other option from the mail: embedding the Debezium engine (3.x) directly in the sink, with its
-  offsets stored in the warehouse in the same transaction as the data. It would avoid findings 2–6
-  (real snapshot LSNs, no landing table) at the cost of writing offset and slot handling ourselves.
+- The other option from the mail, Debezium embedded in the sink, is now tested in
+  [`../embedded-cdc/README.md`](../embedded-cdc/README.md), which also compares the two.
 - Large tables (millions of rows), long runs, multiple SeaTunnel workers, managed PostgreSQL (RDS,
   Cloud SQL), TLS to the source, SeaTunnel's XA exactly-once mode, schema changes (new columns).
 - Airflow tasks for the SeaTunnel job (submit, health, restore) and the connector reconciler's role

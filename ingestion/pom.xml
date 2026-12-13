@@ -40,6 +40,7 @@ under the License.
     <module>ingestion-core</module>
     <module>ingestion-sink</module>
     <module>ingestion-loadgen</module>
+    <module>ingestion-embedded</module>
   </modules>
 
   <properties>
