@@ -127,6 +127,31 @@ fresh source database.
 
 Unit tests: 14 in `EmbeddedCdcWorkerTest`; all 327 Java tests that need no containers pass.
 
+## Side-by-side with BI's Kafka path (2026-12-14)
+
+BI's own Kafka path, run on the same machine against the same database containers, data, load
+generator and reconcile checks: Kafka 4.1.1 (KRaft, one broker), Kafka Connect 4.1.1 with the
+Debezium 3.4.3 PostgreSQL plugin, and BI's `fineract-bi-sink.jar`. They ran as plain processes
+because the container images did not fit on the disk, with the settings from `compose.yaml`
+(512 MB heaps, no topic auto-create, topics from `provision-topics`, the connector config from
+`controlplane.cli connector-config`). Sources `k1` and `k2` are fresh databases, like the ones above.
+
+| # | Test | Kafka path | Embedded (tests above) |
+|---|---|---|---|
+| K1 | Initial snapshot, 13 tables | PASSED in 4.8 s, after removing the heartbeat table from the publication (finding 8) | About 3 s |
+| K2 | 100 tps for 60 s | PASSED; p50 0.78 s, p95 1.11 s | p50 0.23 s, p95 0.45 s |
+| K3 | `kill -9` of Connect during 100 tps, restart | PASSED; **1,066 events published twice** (Connect flushes offsets every 5 s; the sink's LSN guard drops the repeats); p95 11.4 s for that run | 0 events replayed |
+| K4 | `kill -9` of the sink during 100 tps, restart | PASSED; the new sink gets its partitions only after the dead consumer's session times out (45 s), so p50 18.8 s, p95 43.7 s for that run | Restart is just a start |
+| K5 | Two sources at 100 tps each for 90 s, compose heaps (512 MB each) | Both PASSED; p50 0.84 s, p95 1.22 s; peak RSS Kafka 892 + Connect 992 + sink 337 = **2,209 MB** | 237 MB (`-Xmx256m`); p50 0.22 s, p95 0.37 s |
+| K5b | Same, every heap at 256 MB | Both PASSED; p50 0.83 s, p95 1.21 s; peak RSS 484 + 640 + 211 = **1,330 MB** | 237 MB |
+| K6 | WAL kept by an idle source's slot (`heartbeat_table` label set) while another database gets 100 tps | **Builds up**: 22 MB after 150 s and still growing; the heartbeat query ran but the slot did not move (finding 1) | 0–45 MB with a published, captured heartbeat table |
+| K7 | Pause `k1`'s `m_loan` while `k1` and `k2` both get traffic | All six `m_loan` partitions held, so **`k2`'s `m_loan` stalled too** (5 rows in 40 s, while 1,445 of its transactions landed); after resume both PASSED (finding 3) | Only the paused source waits |
+| K8 | Disk used by Kafka | 40 MB of topic data after about 200,000 events (3-day retention) | None |
+| K9 | **30-minute soak, both paths at once on the same machine** (all Kafka-path heaps 256 MB): one busy source each at 100 tps (180,001 transactions each) and one idle source each | Busy `k1` PASSED (542,605 rows); p50 0.79 s, p95 1.13 s, p99 1.22 s, max 1.46 s; peak RSS 1,357 MB, flat after warm-up. **Idle `k2`'s slot held 657 MB after 30 min, growing about 22 MB a minute** | Busy `e5` PASSED (438,717 rows); p50 0.24 s, p95 0.40 s, p99 0.45 s, max 2.81 s; peak RSS 365 MB (`-Xmx256m`, two sources), flat after the first minutes; 0 dead letters, 0 offset warnings. Idle `e6` (heartbeat table) never above 20 MB |
+
+The sink jar was built from this branch, so it includes the `OwnershipCache` fix (finding 2). That
+fix does not affect these runs, because every source here is owned by KAFKA.
+
 ## Findings
 
 1. **WAL builds up without a heartbeat table.** Debezium only moves the slot's confirmed LSN when it
@@ -136,7 +161,8 @@ Unit tests: 14 in `EmbeddedCdcWorkerTest`; all 327 Java tests that need no conta
    either (tested). It works when the heartbeat table is in the publication **and** in
    `table.include.list`; the worker then treats its events as heartbeats. The Kafka path's
    `heartbeat_table` label (`controlplane/connectors.py`) only sets the action query and does not add
-   the table to `table.include.list`, so it looks affected too; worth checking on the Kafka stack.
+   the table to `table.include.list`, and the Kafka stack shows the same build-up (test K6).
+   Publishing the table does not help there either, because the connector then fails (finding 8).
    SeaTunnel did not show this in its test 8 (why was not investigated).
 
 2. **Skips for Python-owned tables are fenced forever (bug in the shared code, Kafka sink too).**
@@ -151,17 +177,22 @@ Unit tests: 14 in `EmbeddedCdcWorkerTest`; all 327 Java tests that need no conta
    0 fences afterwards, and all 327 tests still pass. To be sent as its own PR with a test.
 
 3. **A paused table stops the whole source.** One source is one ordered stream, so the worker waits
-   at the first event of a paused table, and every later event of that source waits too (the Kafka
-   path only holds that table's partitions; the SeaTunnel drainer also holds the whole source, but
-   the backlog sits in the warehouse's landing table instead of in the source's WAL).
+   at the first event of a paused table, and every later event of that source waits too. The Kafka
+   path holds that table's partitions instead. Its message key is only the row id, so every source
+   uses every partition, and the paused table then waits for **all** sources (test K7). The
+   SeaTunnel drainer also holds the whole source, but the backlog sits in the warehouse's landing
+   table instead of in the source's WAL.
 
-4. **One very slow `apply_staged_batch` call (not reproduced).** Right after a 100k-row snapshot,
-   one batch of streamed changes took about 6 minutes at 100% CPU in the warehouse, then the rest
-   caught up in seconds and everything reconciled. A second run with `auto_explain` did not
-   reproduce it. Likely cause (unconfirmed): planner statistics of the raw tables were still from
-   before the snapshot loaded them. The Kafka sink uses the same function and has no statement
-   timeout either, so this is worth a closer look (e.g. `ANALYZE` after a snapshot, or a timeout
-   with retry).
+4. **Very slow `apply_staged_batch` calls, seen once on each path.** Embedded: right after a
+   100k-row snapshot, one batch of streamed changes took about 6 minutes at 100% CPU in the
+   warehouse, then the rest caught up in seconds and everything reconciled. **Kafka path (K2, first
+   try):** right after `k1`'s first snapshot, both sink workers spent over 100 s per call on
+   `m_loan` batches of about 300 rows, also at 100% CPU with no lock wait. After a sink restart the
+   backlog applied in seconds. With `auto_explain` (5 s threshold) on for every later run, nothing
+   was slow again. So the problem is in the shared write path, not in the embedded engine. Both
+   times it hit a sink session that had just loaded a new source. The cause is still unknown (JIT is
+   off, and staging tables are `ON COMMIT DELETE ROWS`). No writer sets a statement timeout, so one
+   such call stalls its worker for as long as it runs.
 
 5. **Snapshot rows have real LSNs.** Debezium's own snapshot gives every row the slot's LSN, so a
    re-snapshot overwrites older rows correctly (no capture-generation bump needed, unlike SeaTunnel
@@ -175,42 +206,52 @@ Unit tests: 14 in `EmbeddedCdcWorkerTest`; all 327 Java tests that need no conta
    commit, but an exception that escapes the handler is retried without our log line; a production
    version should catch and log everything inside `handleBatch`.
 
+8. **BI's `heartbeat_table` label breaks the Kafka connector once the table is published.** With
+   `publication.autocreate.mode=filtered`, Debezium 3.4 checks that the publication matches
+   `table.include.list` and rewrites it if not. When the heartbeat table is in the publication
+   (finding 1 shows it must be) but not in `table.include.list` (the control plane does not add it),
+   the task fails with `Unable to update filtered publication fbi_cdc ... must be owner of
+   publication fbi_cdc`. If `fbi_cdc` owned the publication, Debezium would quietly remove the
+   heartbeat table from it instead. Either way the label cannot stop WAL build-up as it is wired
+   today. The fix is the one the embedded worker uses: add the heartbeat table to
+   `table.include.list` and its `id` to `column.include.list`, and have the sink treat its events as
+   heartbeats. That's a small change in `connectors.py` and the sink, and a candidate for its own PR.
+
 ## Not tested yet
 
-- A side-by-side run against the Kafka stack on the same machine (root disk too full for the images).
-- Large tables (millions of rows), long runs, managed PostgreSQL (RDS, Cloud SQL), TLS to the source,
+- Runs longer than 30 minutes, large tables (millions of rows), managed PostgreSQL (RDS, Cloud SQL), TLS to the source,
   schema changes (new columns), incremental snapshots (signals), Debezium's `snapshot.mode` options
   other than `initial`.
 - Running the same source in two processes by mistake (Postgres refuses a second reader of an active
   slot, so the second engine should fail; not tested).
 - Airflow tasks and the connector reconciler's role (here: start/stop engines and drop stale slots).
 
-## Comparison: SeaTunnel + landing table (A1) vs Debezium embedded in the sink (A2)
+## Comparison: Kafka path vs SeaTunnel + landing table (A1) vs Debezium embedded in the sink (A2)
 
-Same machine, same data, same checks. "Kafka path" figures are the compose memory limits, not
-measured use.
+Same machine, same data, same checks; every figure is measured.
 
-| | SeaTunnel + landing table (A1) | Debezium embedded (A2) |
-|---|---|---|
-| Processes to run | SeaTunnel engine + drainer | One (the embedded sink) |
-| Memory, 2 sources | about 610 MB engine (`-Xmx512m`) + 270 MB drainer | **237 MB** total (`-Xmx256m`) |
-| Kafka path, for reference | Kafka 1 GB + Connect 1 GB + sink 768 MB (limits) | same |
-| Download / jar | SeaTunnel 3.1.0 distribution, 565 MB unpacked | 40 MB jar |
-| Debezium version | 1.9.8 (inside SeaTunnel) | 3.4.3 (same line as the Kafka path) |
-| Latency p50 / p95 | 1.4–1.65 s / 2.3–3.4 s (follows the 5 s checkpoint) | **0.22–0.24 s / 0.37–0.45 s** |
-| LSN in each change | Yes; snapshot rows 0 | Yes; snapshot rows real |
-| Deletes | Yes; tombstones must be off or the job crashes in a loop | Yes |
-| Crash recovery | At-least-once: 1,000 events replayed in one test; must use `--restore-with-checkpoint`; `-r` silently re-snapshots and lost deletes | **0 events replayed** in 4 crashes; restart = start |
-| PII left out | Yes (checked on a landed record) | Yes (checked on a live record) |
-| Snapshot under load | PASSED | PASSED (one 6-minute slow batch on the first try, finding 4) |
-| WAL when only other tables change | No build-up | Builds up unless a published heartbeat table is used |
-| Paused table | Whole source waits; backlog in the warehouse | Whole source waits; backlog in the source's WAL |
-| Engine switch (shadow, gate, dual control) | PASSED | PASSED, including the switch back to Python |
-| New code | about 540 lines (job template, renderer, drainer, landing SQL) | about 880 lines (module) |
-| Upstream issues found | Tombstone NPE loop; `topic.prefix` ignored; old Debezium | None in Debezium; one bug in BI's shared routing code (finding 2) |
-| Who owns the hard parts | SeaTunnel: checkpoints, restore, job lifecycle (REST API) | Us: offset store (small), engine lifecycle, one engine per source |
+| | Kafka path (today, PR #102) | SeaTunnel + landing table (A1) | Debezium embedded (A2) |
+|---|---|---|---|
+| Processes to run | Kafka + Kafka Connect + sink | SeaTunnel engine + drainer | One (the embedded sink) |
+| Memory, 2 sources (peak RSS) | 2,209 MB at compose heaps; 1,330–1,357 MB with 256 MB heaps | about 610 MB engine (`-Xmx512m`) + 270 MB drainer | **237 MB** (90 s), 365 MB over a 30-minute soak (`-Xmx256m`) |
+| Download / jar | Kafka 133 MB + Debezium plugin 5 MB + 27 MB sink jar | SeaTunnel 3.1.0 distribution, 565 MB unpacked | 40 MB jar |
+| Debezium version | 3.4.3 | 1.9.8 (inside SeaTunnel) | 3.4.3 |
+| Latency p50 / p95 | 0.78–0.84 s / 1.1–1.2 s (same over 30 minutes) | 1.4–1.65 s / 2.3–3.4 s (follows the 5 s checkpoint) | **0.22–0.24 s / 0.37–0.45 s** (same over 30 minutes) |
+| LSN in each change | Yes; snapshot rows real | Yes; snapshot rows 0 | Yes; snapshot rows real |
+| Deletes | Yes | Yes; tombstones must be off or the job crashes in a loop | Yes |
+| Crash recovery | Connect crash: 1,066 events sent twice (the guard absorbs them); sink crash: 45 s pause until the consumer group frees the partitions | At-least-once: 1,000 events replayed in one test; must use `--restore-with-checkpoint`; `-r` silently re-snapshots and lost deletes | **0 events replayed** in 4 crashes; restart = start |
+| PII left out | Same connector config | Yes (checked on a landed record) | Yes (checked on a live record) |
+| Snapshot under load | Not run on this path | PASSED | PASSED (one 6-minute slow batch on the first try, finding 4) |
+| WAL when only other tables change | **Builds up** (657 MB in 30 minutes at 100 tps elsewhere); the `heartbeat_table` label cannot fix it as wired (finding 8) | No build-up | Builds up unless a published heartbeat table is used (supported; never above 20 MB in the soak) |
+| Paused table | That table waits **for every source** | Whole source waits; backlog in the warehouse | Whole source waits; backlog in the source's WAL |
+| Engine switch (shadow, gate, dual control) | Covered by PR #102's tests | PASSED | PASSED, including the switch back to Python |
+| New code | None | about 540 lines (job template, renderer, drainer, landing SQL) | about 880 lines (module) |
+| Upstream issues found | Heartbeat label and publication conflict (finding 8); shared fencing bug (finding 2) | Tombstone NPE loop; `topic.prefix` ignored; old Debezium | None in Debezium; one bug in BI's shared routing code (finding 2) |
+| Who owns the hard parts | Kafka and Connect: offsets, retries, rebalancing; plus topic operations | SeaTunnel: checkpoints, restore, job lifecycle (REST API) | Us: offset store (small), engine lifecycle, one engine per source |
 
-**Reading of the results.** Both keep everything from `apply_staged_batch()` onward unchanged and
+**Reading of the results.** The Kafka path is solid (every reconcile passed, latency under 1.5 s
+for 30 minutes), but it is the heaviest to run: three processes and 1.3–2.2 GB for two sources.
+Both Kafka-free options keep everything from `apply_staged_batch()` onward unchanged and
 both reconcile in every test. The embedded engine is simpler to run (one small process, no landing
 table, no checkpoints to restore), faster, uses a quarter of the memory and the same Debezium as the
 Kafka path, and its offsets commit with the data, so crashes replay nothing. SeaTunnel brings its
