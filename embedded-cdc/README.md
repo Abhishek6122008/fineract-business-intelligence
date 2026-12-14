@@ -28,12 +28,12 @@ It is a spike: enough to measure, not production code.
 
 ![Kafka path vs SeaTunnel vs embedded Debezium: memory, p95 latency, events re-sent after a crash, programs to run](img/comparison.svg)
 
-| Lower is better | Kafka path (today) | **SeaTunnel + landing (proposed)** | Embedded Debezium |
+| Lower is better | Kafka path (today) | SeaTunnel + landing | **Embedded Debezium** |
 |---|---|---|---|
-| Memory, 2 sources | 1,330 MB (2,209 at compose defaults) | **about 880 MB** | 237 MB |
-| Latency p95 | 1.2 s | **about 3 s** | 0.4 s |
-| Events re-sent after a crash | 1,066 | **1,000** | 0 |
-| Programs to run | 3 | **2** | 1 |
+| Memory, 2 sources | 1,330 MB (2,209 at compose defaults) | about 880 MB | **237 MB** |
+| Latency p95 | 1.2 s | about 3 s | **0.4 s** |
+| Events re-sent after a crash | 1,066 | 1,000 | **0** |
+| Programs to run | 3 | 2 | **1** |
 
 Every run reconciled row for row. The full results and the detailed comparison are below.
 
@@ -267,7 +267,6 @@ both reconcile in every test. The embedded engine is simpler to run (one small p
 table, no checkpoints to restore), faster, uses a quarter of the memory and the same Debezium as the
 Kafka path, and its offsets commit with the data, so crashes replay nothing. SeaTunnel brings its
 own job management and does not hold WAL when captured tables are quiet, but needs care with
-tombstones, restores and snapshot LSNs, and runs an old Debezium. On these numbers alone the
-embedded engine is lighter. SeaTunnel is an Apache project, though, so the design note
-(`docs/kafka-free-cdc-design-note.md`) proposes SeaTunnel, with the embedded engine as the
-alternative.
+tombstones, restores and snapshot LSNs, and runs an old Debezium. For BI, the embedded engine looks
+like the better default; SeaTunnel stays interesting where a site already runs it (for example for
+the migration tooling in PR #152).

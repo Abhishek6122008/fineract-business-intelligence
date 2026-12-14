@@ -77,25 +77,15 @@ table compares all three.
 
 ## Recommendation (for discussion)
 
-Build option A, SeaTunnel, as the Kafka-free path. Option B stays as a documented alternative if
-the community prefers it.
+Build option B as the Kafka-free path, and keep option A documented as an alternative for sites
+that already run SeaTunnel (for example with the migration tooling from PR #152). B is smaller to
+run, faster, uses the same Debezium as the Kafka path, and avoids A's restore and snapshot traps.
+A's real advantage is that SeaTunnel manages jobs, checkpoints and restores for us; in B that
+lifecycle is ours, but it is small (one process, one offset table) and fits the existing
+reconciler.
 
-- **An Apache project.** SeaTunnel is an ASF project, so BI builds on the Apache ecosystem rather
-  than on a third-party library. The SeaTunnel setup from PR #152 is reused, not new.
-- **Lighter than today.** It needs two programs and about 880 MB for two sources, against three
-  programs and 1.3-2.2 GB for the Kafka path.
-- **Fast enough for BI.** Latency is about 1.5 s typical and 3 s slow-case (p95), which is fine
-  for reporting.
-- **No WAL build-up.** It was the only option where quiet captured tables did not hold WAL.
-- **SeaTunnel manages the hard parts.** It owns jobs, checkpoints and restores (REST API).
-
-Its rough edges are known and each has a workaround: turn tombstones off, restore with
-`--restore-with-checkpoint`, and bump the capture generation for a re-snapshot. The project would
-report them upstream and help fix them in SeaTunnel: the tombstone crash loop, `topic.prefix`
-being ignored, and the Debezium version (1.9.8).
-
-Option B came out even lighter (one process, 237 MB, 0.4 s p95, no replay after a crash). If the
-community prefers it, the same plan applies with B's runner in place of A's.
+This changes the title of the idea from "SeaTunnel" to "Kafka-free CDC", so it needs agreement on
+dev@ before the proposal is written around it.
 
 ## What the project would build (either option)
 
