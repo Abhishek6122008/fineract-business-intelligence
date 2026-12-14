@@ -26,6 +26,17 @@ is at the end of this page.
 
 It is a spike: enough to measure, not production code.
 
+![Kafka path vs SeaTunnel vs embedded Debezium: memory, p95 latency, events re-sent after a crash, programs to run](img/comparison.svg)
+
+| Lower is better | Kafka path (today) | SeaTunnel + landing | **Embedded Debezium** |
+|---|---|---|---|
+| Memory, 2 sources | 1,330 MB (2,209 at compose defaults) | about 880 MB | **237 MB** |
+| Latency p95 | 1.2 s | about 3 s | **0.4 s** |
+| Events re-sent after a crash | 1,066 | 1,000 | **0** |
+| Programs to run | 3 | 2 | **1** |
+
+Every run reconciled row for row. The full results and the detailed comparison are below.
+
 ## How it works
 
 ```

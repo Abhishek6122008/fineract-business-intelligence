@@ -61,6 +61,8 @@ BI's Kafka path was also measured on the same machine with the same checks (resu
 `embedded-cdc/README.md`, tests K1-K9, including a 30-minute soak of both paths at once), so the
 table compares all three.
 
+![Kafka path vs SeaTunnel vs embedded Debezium](../embedded-cdc/img/comparison.svg)
+
 | | Kafka path (today) | A. SeaTunnel + landing | B. Embedded Debezium |
 |---|---|---|---|
 | Processes | 3 (Kafka, Connect, sink) | 2 (engine, drainer) | 1 |
